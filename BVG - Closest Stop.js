@@ -1,20 +1,31 @@
 // Variables used by Scriptable.
 // These must be at the very top of the file. Do not edit.
 // icon-color: yellow; icon-glyph: bus;
-// Departures at the BVG stop closest to you. Without a location, it shows the last stop, or Glasgower Str.
-// Looks like an amber LED departure board. Use as a medium widget.
+// Departures at the BVG stop closest to you. Without a location, it shows the last stop, or S+U Berlin Hauptbahnhof.
+// Looks like an amber LED departure board. Use as a medium or large widget.
 // Location in a widget: set Settings › Privacy › Location Services › Scriptable to "While Using the App or Widgets".
+// Fixed stop: type a BVG stop ID (for example 900011104) as the widget's Parameter. Empty: the closest stop.
 const API = "https://v6.bvg.transport.rest"
-const DEFAULT_STOP = { id: "900011104", name: "Glasgower Str." }
+const DEFAULT_STOP = { id: "900003201", name: "S+U Berlin Hauptbahnhof" }
 const MOVE_M = 200 // look for a new stop only after you move more than this distance
 const MAX_ACCURACY_M = 500 // a less exact location can point to a stop that is not near you
-const ROWS = 4 // 5 rows and the button fit only on the largest iPhones (170 pt widget height)
+// Medium: 5 rows and the button fit only on the largest iPhones (170 pt high).
+// Large: 12 rows fit also on the smallest iPhones (311 pt high).
+const ROWS = config.widgetFamily === "large" ? 12 : 4
 const AMBER = new Color("#FFB000")
 const FONT = Font.boldMonospacedSystemFont(13)
 
+// The parameter goes into the API URL, so accept digits only.
+const PINNED_ID = String(args.widgetParameter ?? "").trim()
+if (PINNED_ID && !/^\d+$/.test(PINNED_ID)) {
+  throw new Error(`Widget parameter "${PINNED_ID}" is not a BVG stop ID. Use digits only, for example 900011104.`)
+}
+
 const fm = FileManager.local()
 // Library, not cache: iOS can delete the cache folder at any time, and then the widget forgets the last stop.
-const cachePath = fm.joinPath(fm.libraryDirectory(), "bvg-nearby-board.json") // { fetchedAt, stop, where, deps }
+// Each fixed stop has its own file, so a fixed-stop widget does not change the stop of a closest-stop widget.
+const cachePath = fm.joinPath(fm.libraryDirectory(),
+  PINNED_ID ? `bvg-stop-${PINNED_ID}.json` : "bvg-nearby-board.json") // { fetchedAt, stop, where, deps }
 const hhmm = new DateFormatter()
 hhmm.dateFormat = "HH:mm"
 
@@ -77,6 +88,14 @@ async function nearestStop(loc) {
   return { id: s.id, name: shortName(s.name) }
 }
 
+async function stopById(id) {
+  const req = new Request(`${API}/stops/${id}`)
+  req.timeoutInterval = 8
+  const s = await req.loadJSON()
+  if (!s?.name) throw new Error(`No stop with the ID ${id}`) // the API answers 404 with an error object
+  return { id, name: shortName(s.name) }
+}
+
 async function fetchDeps(stopId) {
   const req = new Request(`${API}/stops/${stopId}/departures?duration=90&results=${ROWS + 2}`)
   req.timeoutInterval = 10
@@ -97,20 +116,32 @@ const cached = fm.fileExists(cachePath) ? JSON.parse(fm.readString(cachePath)) :
 let stop = cached?.stop ?? DEFAULT_STOP
 let where = cached?.where ?? null // the place where we last looked for the closest stop
 
-// Look for the closest stop only after a move of more than MOVE_M, to save one API call on most refreshes.
-try {
-  Location.setAccuracyToHundredMeters()
-  const loc = await within(5000, Location.current())
-  if (loc.horizontalAccuracy > MAX_ACCURACY_M) {
-    throw new Error(`Location not exact enough: ${Math.round(loc.horizontalAccuracy)} m`)
+if (PINNED_ID) {
+  // Fixed stop: get its name one time, then read it from the file. Without a name, show the ID.
+  stop = cached?.stop ?? { id: PINNED_ID, name: PINNED_ID }
+  if (stop.name === PINNED_ID) {
+    try {
+      stop = await stopById(PINNED_ID)
+    } catch (e) {
+      console.log(`No name for the stop ${PINNED_ID}: ${e}`)
+    }
   }
-  if (!where || distanceM(where, loc) > MOVE_M) {
-    stop = await nearestStop(loc)
-    where = { latitude: loc.latitude, longitude: loc.longitude }
-    console.log(`Closest stop: ${stop.name} (${stop.id})`)
+} else {
+  // Look for the closest stop only after a move of more than MOVE_M, to save one API call on most refreshes.
+  try {
+    Location.setAccuracyToHundredMeters()
+    const loc = await within(5000, Location.current())
+    if (loc.horizontalAccuracy > MAX_ACCURACY_M) {
+      throw new Error(`Location not exact enough: ${Math.round(loc.horizontalAccuracy)} m`)
+    }
+    if (!where || distanceM(where, loc) > MOVE_M) {
+      stop = await nearestStop(loc)
+      where = { latitude: loc.latitude, longitude: loc.longitude }
+      console.log(`Closest stop: ${stop.name} (${stop.id})`)
+    }
+  } catch (e) {
+    console.log(`Keep the stop ${stop.name}: ${e}`)
   }
-} catch (e) {
-  console.log(`Keep the stop ${stop.name}: ${e}`)
 }
 
 let data
@@ -141,7 +172,7 @@ function buildWidget() {
   w.url = "https://www.bvg.de/de/verbindungen/verbindungssuche"
 
   // Header: stop name on the left, time of the data on the right ("⚠" = offline cache).
-  const time = data ? `${offline ? "⚠ " : ""} At ${hhmm.string(new Date(data.fetchedAt))}` : "--:--"
+  const time = data ? `${offline ? "⚠ " : ""}Stand ${hhmm.string(new Date(data.fetchedAt))}` : "--:--"
   const head = w.addStack()
   head.centerAlignContent()
   addLed(head, data?.stop.name ?? stop.name).font = Font.boldMonospacedSystemFont(15)
